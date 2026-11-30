@@ -72,6 +72,7 @@ typedef struct {
         char *genicam_xml_url;
 
 	guint32 frame_id;
+	guint frame_id_skip;	/* frames to skip at the next frame (simulated loss), atomic */
 	double trigger_frequency;
 
 	GMutex timestamp_mutex;
@@ -824,10 +825,9 @@ arv_fake_camera_fill_buffer (ArvFakeCamera *camera, ArvBuffer *buffer, guint32 *
 		return;
 	}
 
-	/* frame id is a 16 bit value, 0 is invalid */
-	camera->priv->frame_id = (camera->priv->frame_id + 1) % 65536;
-	if (camera->priv->frame_id == 0)
-		camera->priv->frame_id = 1;
+	/* frame id is a 16 bit value, 0 is invalid: 65535 is followed by 1 */
+	camera->priv->frame_id = ((guint64) camera->priv->frame_id +
+				  g_atomic_int_and (&camera->priv->frame_id_skip, 0)) % 65535 + 1;
 
 	buffer->priv->payload_type = ARV_BUFFER_PAYLOAD_TYPE_IMAGE;
 	buffer->priv->chunk_endianness = G_BIG_ENDIAN;
@@ -974,6 +974,25 @@ arv_fake_camera_set_timestamp_clock (ArvFakeCamera *camera, ArvFakeCameraTimesta
 	camera->priv->timestamp_drift_ppm = drift_ppm;
 	camera->priv->timestamp_anchor_ns = _get_host_time_ns (clock, g_get_monotonic_time () * 1000);
 	g_mutex_unlock (&camera->priv->timestamp_mutex);
+}
+
+/**
+ * arv_fake_camera_skip_frames:
+ * @camera: a #ArvFakeCamera
+ * @n_frames: number of frames to lose
+ *
+ * Simulate the loss of @n_frames frames: the frame id of the next frame is
+ * @n_frames higher than without the loss (16 bit, wrapping from 65535 to 1).
+ *
+ * Since: 0.10.0
+ */
+
+void
+arv_fake_camera_skip_frames (ArvFakeCamera *camera, guint n_frames)
+{
+	g_return_if_fail (ARV_IS_FAKE_CAMERA (camera));
+
+	g_atomic_int_add ((gint *) &camera->priv->frame_id_skip, n_frames);
 }
 
 /**

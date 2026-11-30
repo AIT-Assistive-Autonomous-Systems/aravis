@@ -147,6 +147,7 @@ ARV_API void			arv_fake_camera_set_timestamp_clock	(ArvFakeCamera *camera,
 									 ArvFakeCameraTimestampClock clock,
 									 gint64 offset_ns, double drift_ppm);
 ARV_API void			arv_fake_camera_resync_timestamp	(ArvFakeCamera *camera);
+ARV_API void			arv_fake_camera_skip_frames		(ArvFakeCamera *camera, guint n_frames);
 ARV_API gboolean		arv_fake_camera_is_in_free_running_mode (ArvFakeCamera *camera);
 ARV_API gboolean		arv_fake_camera_is_in_software_trigger_mode (ArvFakeCamera *camera);
 ARV_API gboolean		arv_fake_camera_check_and_acknowledge_software_trigger (ArvFakeCamera *camera);

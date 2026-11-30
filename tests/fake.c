@@ -1529,6 +1529,40 @@ timestamp_clock_test (void)
 	g_object_unref (fake_camera);
 }
 
+static void
+skip_frames_test (void)
+{
+	ArvFakeCamera *fake_camera;
+	ArvBuffer *buffer;
+	guint64 id;
+
+	fake_camera = arv_fake_camera_new ("TestSkip");
+	g_assert (ARV_IS_FAKE_CAMERA (fake_camera));
+	buffer = arv_buffer_new (arv_fake_camera_get_payload (fake_camera), NULL);
+
+	arv_fake_camera_fill_buffer (fake_camera, buffer, NULL);
+	id = arv_buffer_get_frame_id (buffer);
+
+	/* 3 frames lost: the next id is 4 higher, then consecutive again */
+	arv_fake_camera_skip_frames (fake_camera, 3);
+	arv_fake_camera_fill_buffer (fake_camera, buffer, NULL);
+	g_assert_cmpuint (arv_buffer_get_frame_id (buffer), ==, (id + 4 - 1) % 65535 + 1);
+	id = arv_buffer_get_frame_id (buffer);
+	arv_fake_camera_fill_buffer (fake_camera, buffer, NULL);
+	g_assert_cmpuint (arv_buffer_get_frame_id (buffer), ==, id % 65535 + 1);
+
+	/* 16 bit: 65535 is followed by 1, 0 is never used */
+	id = arv_buffer_get_frame_id (buffer);
+	arv_fake_camera_skip_frames (fake_camera, (65535 - id) - 1);
+	arv_fake_camera_fill_buffer (fake_camera, buffer, NULL);
+	g_assert_cmpuint (arv_buffer_get_frame_id (buffer), ==, 65535);
+	arv_fake_camera_fill_buffer (fake_camera, buffer, NULL);
+	g_assert_cmpuint (arv_buffer_get_frame_id (buffer), ==, 1);
+
+	g_object_unref (buffer);
+	g_object_unref (fake_camera);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -1565,6 +1599,7 @@ main (int argc, char *argv[])
 	g_test_add_func ("/fake/event-overflow", event_overflow_test);
 #endif
 	g_test_add_func ("/fake/timestamp-clock", timestamp_clock_test);
+	g_test_add_func ("/fake/skip-frames", skip_frames_test);
 
 	result = g_test_run();
 
