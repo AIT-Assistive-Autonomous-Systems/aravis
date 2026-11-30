@@ -910,6 +910,165 @@ device_clock_step_test (void)
         clock_test_teardown (&test);
 }
 
+/* Frame loss: the camera's frame id is the buffer offset; a gap is flagged
+ * DISCONT, counted in "stats" and reported with a QoS message; the 16 bit
+ * frame id wraps from 65535 to 1 without a gap; a step back (id reset) is a
+ * discontinuity without loss. Fake_1 skips frame ids on request. */
+
+#define FRAME_LOSS_PULL_TIMEOUT	(3 * GST_SECOND)
+
+static guint64
+frame_loss_next_id (guint64 id, guint64 n_skipped)
+{
+        return (id + n_skipped) % 65535 + 1;
+}
+
+static void
+frame_loss_pull (ClockTest *test, guint64 *offset, gboolean *discont)
+{
+        GstSample *sample = gst_app_sink_try_pull_sample (GST_APP_SINK (test->sink), FRAME_LOSS_PULL_TIMEOUT);
+        GstBuffer *buffer;
+
+        g_assert_nonnull (sample);
+        buffer = gst_sample_get_buffer (sample);
+        *offset = GST_BUFFER_OFFSET (buffer);
+        g_assert_cmpuint (GST_BUFFER_OFFSET_END (buffer), ==, *offset + 1);
+        *discont = GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_DISCONT);
+        gst_sample_unref (sample);
+}
+
+/* Skips n frame ids and pulls up to the jump: the frames before it follow
+ * each other, the jump is DISCONT. Returns the frame id after the jump. */
+static guint64
+frame_loss_skip (ClockTest *test, guint64 last, guint n_frames)
+{
+        arv_fake_camera_skip_frames (test->fake_camera, n_frames);
+
+        for (;;) {
+                guint64 offset;
+                gboolean discont;
+
+                frame_loss_pull (test, &offset, &discont);
+                if (offset == frame_loss_next_id (last, 0)) {
+                        /* produced before the skip */
+                        g_assert_false (discont);
+                        last = offset;
+                        continue;
+                }
+                g_assert_cmpuint (offset, ==, frame_loss_next_id (last, n_frames));
+                g_assert_true (discont);
+                return offset;
+        }
+}
+
+static void
+frame_loss_check_qos (ClockTest *test, guint64 dropped_total)
+{
+        GstMessage *msg = gst_bus_timed_pop_filtered (GST_ELEMENT_BUS (test->pipeline), GST_SECOND,
+                                                      GST_MESSAGE_QOS);
+        GstFormat format;
+        guint64 processed;
+        guint64 dropped;
+
+        g_assert_nonnull (msg);
+        g_assert_true (GST_MESSAGE_SRC (msg) == GST_OBJECT (test->source));
+        gst_message_parse_qos_stats (msg, &format, &processed, &dropped);
+        g_assert_cmpint (format, ==, GST_FORMAT_BUFFERS);
+        g_assert_cmpuint (processed, >, 0);
+        g_assert_cmpuint (dropped, ==, dropped_total);
+        gst_message_unref (msg);
+}
+
+static void
+frame_loss_check_stats (ClockTest *test, guint64 lost, guint64 discont, guint64 min_frames)
+{
+        GstStructure *stats = NULL;
+        guint64 value = 0;
+
+        g_object_get (test->source, "stats", &stats, NULL);
+        g_assert_nonnull (stats);
+        g_assert_true (gst_structure_has_name (stats, "application/x-aravis-stats"));
+        g_assert_true (gst_structure_get_uint64 (stats, "lost", &value));
+        g_assert_cmpuint (value, ==, lost);
+        g_assert_true (gst_structure_get_uint64 (stats, "discont", &value));
+        g_assert_cmpuint (value, ==, discont);
+        g_assert_true (gst_structure_get_uint64 (stats, "frames", &value));
+        g_assert_cmpuint (value, >=, min_frames);
+        g_assert_true (gst_structure_get_uint64 (stats, "incomplete", &value));
+        g_assert_cmpuint (value, ==, 0);
+        /* the stream's own counters are included */
+        g_assert_true (gst_structure_get_uint64 (stats, "n_completed_buffers", &value));
+        g_assert_cmpuint (value, >=, min_frames);
+        gst_structure_free (stats);
+}
+
+static void
+frame_loss_test (void)
+{
+        ClockTest test;
+        guint64 id;
+        guint64 previous;
+        guint64 lost = 0;
+        guint64 discont = 0;
+        guint64 n_pulled = 0;
+        gboolean is_discont;
+        gboolean wrapped = FALSE;
+        guint i;
+
+        clock_test_setup (&test);
+        g_assert_cmpint (gst_element_set_state (test.pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+
+        /* consecutive frames: the offset counts up, no DISCONT after the first */
+        frame_loss_pull (&test, &id, &is_discont);
+        for (i = 0; i < 3; i++) {
+                previous = id;
+                frame_loss_pull (&test, &id, &is_discont);
+                g_assert_cmpuint (id, ==, frame_loss_next_id (previous, 0));
+                g_assert_false (is_discont);
+        }
+        n_pulled = 4;
+
+        /* 3 frames lost */
+        id = frame_loss_skip (&test, id, 3);
+        lost += 3;
+        discont++;
+        frame_loss_check_qos (&test, lost);
+        frame_loss_check_stats (&test, lost, discont, n_pulled);
+
+        /* up to just before the 16 bit wrap, in steps below half the range */
+        while (id < 65500) {
+                guint n = MIN (30000, 65500 - id);
+
+                id = frame_loss_skip (&test, id, n);
+                lost += n;
+                discont++;
+                frame_loss_check_qos (&test, lost);
+        }
+
+        /* the wrap from 65535 to 1 is no gap */
+        for (i = 0; i < 100 && !wrapped; i++) {
+                previous = id;
+                frame_loss_pull (&test, &id, &is_discont);
+                g_assert_cmpuint (id, ==, frame_loss_next_id (previous, 0));
+                g_assert_false (is_discont);
+                wrapped = id < previous;
+        }
+        g_assert_true (wrapped);
+        frame_loss_check_stats (&test, lost, discont, n_pulled);
+
+        /* a jump by more than half the 16 bit range reads as a step back: a
+         * discontinuity without loss, no QoS message */
+        id = frame_loss_skip (&test, id, 40000);
+        discont++;
+        g_assert_null (gst_bus_pop_filtered (GST_ELEMENT_BUS (test.pipeline), GST_MESSAGE_QOS));
+        frame_loss_check_stats (&test, lost, discont, n_pulled);
+
+        g_print ("frame loss: %" G_GUINT64_FORMAT " frames lost in %" G_GUINT64_FORMAT
+                 " discontinuities, wrap at 65535 passed\n", lost, discont);
+
+        clock_test_teardown (&test);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -941,6 +1100,7 @@ main (int argc, char *argv[])
 	g_test_add_func ("/gst/fixed-rate", fixed_rate_test);
 	g_test_add_func ("/gst/device-clock-drift", device_clock_drift_test);
 	g_test_add_func ("/gst/device-clock-step", device_clock_step_test);
+	g_test_add_func ("/gst/frame-loss", frame_loss_test);
 
 	result = g_test_run();
 

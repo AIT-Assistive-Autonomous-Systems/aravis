@@ -95,6 +95,14 @@ struct _GstAravis {
 	GstClockTime last_pts;		/* running time of the last frame (kept monotonic) */
 	guint64 last_timestamp;		/* device timestamp of the last frame (duration) */
 
+	/* Frame loss, by the camera's frame id. Under the object lock. */
+	gboolean have_frame_id;		/* last_frame_id valid; cleared when an acquisition starts */
+	guint64 last_frame_id;
+	guint64 n_frames;		/* frames pushed */
+	guint64 n_lost;			/* frames missing between pushed ones (frame id gaps) */
+	guint64 n_incomplete;		/* frames received incomplete or in error, dropped */
+	guint64 n_discont;		/* discontinuities: frame id gaps and resets */
+
 	char *trigger_source;
 
 	char *features;

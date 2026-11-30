@@ -28,6 +28,14 @@
  *
  * Source using the Aravis vision library
  *
+ * Frame loss: each buffer carries the camera's frame id in its offset
+ * (GST_BUFFER_OFFSET, OFFSET_END = offset + 1). The first buffer after frames
+ * went missing (lost on the way or dropped as incomplete), or after the frame
+ * id was reset, is flagged DISCONT; missing frames are also reported with a
+ * QoS message (format buffers: processed = frames pushed, dropped = frames
+ * missing). The "stats" property has the counters, those of the current
+ * stream included.
+ *
  * <refsect2>
  * <title>Example launch line</title>
  * |[
@@ -106,6 +114,7 @@ enum
   PROP_TIMING_MODE,
   PROP_CHUNKS,
   PROP_CHUNKS_CONFIGURE,
+  PROP_STATS,
   N_PROPERTIES
 };
 
@@ -652,6 +661,7 @@ gst_aravis_set_caps (GstBaseSrc *src, GstCaps *caps)
 
 	gst_aravis->last_pts = GST_CLOCK_TIME_NONE;
 	gst_aravis->last_timestamp = 0;
+	gst_aravis->have_frame_id = FALSE;
 
 	if (error)
 		goto errored;
@@ -855,6 +865,11 @@ gst_aravis_start (GstBaseSrc *src)
 		result = gst_aravis_init_camera (gst_aravis, &notify, &error);
 
 	if (result) gst_aravis->all_caps = gst_aravis_get_all_camera_caps (gst_aravis, &error);
+	gst_aravis->have_frame_id = FALSE;
+	gst_aravis->n_frames = 0;
+	gst_aravis->n_lost = 0;
+	gst_aravis->n_incomplete = 0;
+	gst_aravis->n_discont = 0;
 	GST_OBJECT_UNLOCK (gst_aravis);
 
 	if (notify)
@@ -907,6 +922,67 @@ gst_aravis_stop( GstBaseSrc * src )
  * 1588), matching the timestamp/x-ptp convention of rtpjitterbuffer. */
 static GstStaticCaps ptp_reference_timestamp_caps = GST_STATIC_CAPS ("timestamp/x-ptp");
 
+/* Frame id increment. GigE Vision block ids without extended ids are 16 bit
+ * and wrap from 65535 to 1 (0 is invalid); 64 bit ids do not wrap in
+ * practice. Between two 16 bit ids the shorter way round is taken, so a jump
+ * of more than half the range reads as a step back (a reset, no loss). */
+static gint64
+gst_aravis_frame_id_increment (guint64 last, guint64 id)
+{
+	gint64 increment = (gint64) (id - last);
+
+	if (last <= G_MAXUINT16 && id <= G_MAXUINT16) {
+		if (increment < -(G_MAXUINT16 / 2))
+			increment += G_MAXUINT16;
+		else if (increment > G_MAXUINT16 / 2)
+			increment -= G_MAXUINT16;
+	}
+
+	return increment;
+}
+
+static GstStructure *
+gst_aravis_create_stats (GstAravis *gst_aravis)
+{
+	GstStructure *stats;
+	ArvStream *stream;
+
+	GST_OBJECT_LOCK (gst_aravis);
+	stats = gst_structure_new ("application/x-aravis-stats",
+				   "frames", G_TYPE_UINT64, gst_aravis->n_frames,
+				   "lost", G_TYPE_UINT64, gst_aravis->n_lost,
+				   "incomplete", G_TYPE_UINT64, gst_aravis->n_incomplete,
+				   "discont", G_TYPE_UINT64, gst_aravis->n_discont,
+				   NULL);
+	stream = gst_aravis->stream != NULL ? g_object_ref (gst_aravis->stream) : NULL;
+	GST_OBJECT_UNLOCK (gst_aravis);
+
+	/* The stream's own counters (n_completed_buffers, n_failures,
+	 * n_missing_frames, packet and resend counters ...), whatever its type
+	 * declares. They start again with each stream (new caps). */
+	if (stream != NULL) {
+		guint n_infos = arv_stream_get_n_infos (stream);
+		guint i;
+
+		for (i = 0; i < n_infos; i++) {
+			const char *name = arv_stream_get_info_name (stream, i);
+			GType type = arv_stream_get_info_type (stream, i);
+
+			if (name == NULL)
+				continue;
+			if (type == G_TYPE_UINT64)
+				gst_structure_set (stats, name, G_TYPE_UINT64,
+						   arv_stream_get_info_uint64 (stream, i), NULL);
+			else if (type == G_TYPE_DOUBLE)
+				gst_structure_set (stats, name, G_TYPE_DOUBLE,
+						   arv_stream_get_info_double (stream, i), NULL);
+		}
+		g_object_unref (stream);
+	}
+
+	return stats;
+}
+
 static GstFlowReturn
 gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
 {
@@ -923,6 +999,10 @@ gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
         GstClockTime now;
         GstClockTime pts = GST_CLOCK_TIME_NONE;
         gint64 delay;
+        guint64 frame_id;
+        guint64 n_frames;
+        guint64 n_lost;
+        guint64 n_lost_total = 0;
         guint64 buffer_timeout_us;
         guint64 remaining_timeout_us;
 	gboolean base_src_does_timestamp;
@@ -977,8 +1057,14 @@ gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
                 remaining_timeout_us = buffer_timeout_us;
 
                 status = arv_buffer_get_status (arv_buffer);
-                if (status != ARV_BUFFER_STATUS_SUCCESS)
+                if (status != ARV_BUFFER_STATUS_SUCCESS) {
+                        GST_DEBUG_OBJECT (gst_aravis, "Frame %" G_GUINT64_FORMAT " dropped: status %d",
+                                          arv_buffer_get_frame_id (arv_buffer), status);
+                        GST_OBJECT_LOCK (gst_aravis);
+                        gst_aravis->n_incomplete++;
+                        GST_OBJECT_UNLOCK (gst_aravis);
                         continue;
+                }
 
                 break;
         }
@@ -992,6 +1078,7 @@ gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
 	arv_row_stride = width * ARV_PIXEL_FORMAT_BIT_PER_PIXEL (arv_buffer_get_image_pixel_format (arv_buffer)) / 8;
 	timestamp_ns = arv_buffer_get_timestamp (arv_buffer);
 	received_ns = arv_buffer_get_system_timestamp (arv_buffer);
+	frame_id = arv_buffer_get_frame_id (arv_buffer);
 
 	/* Gstreamer requires row stride to be a multiple of 4 */
 	if ((arv_row_stride & 0x3) != 0) {
@@ -1019,6 +1106,33 @@ gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
                                                        buffer_data, buffer_size, 0, buffer_size,
                                                        data, gst_aravis_buffer_data_free);
         }
+
+	/* The camera's frame id as the offset, as v4l2src does with the V4L2
+	 * sequence. A gap (frames lost or dropped as incomplete) or a reset of
+	 * the id is a discontinuity. */
+	GST_BUFFER_OFFSET (*buffer) = frame_id;
+	GST_BUFFER_OFFSET_END (*buffer) = frame_id + 1;
+	n_lost = 0;
+	GST_OBJECT_LOCK (gst_aravis);
+	if (gst_aravis->have_frame_id) {
+		gint64 increment = gst_aravis_frame_id_increment (gst_aravis->last_frame_id, frame_id);
+
+		if (increment != 1) {
+			GST_BUFFER_FLAG_SET (*buffer, GST_BUFFER_FLAG_DISCONT);
+			gst_aravis->n_discont++;
+			if (increment > 1) {
+				n_lost = increment - 1;
+				gst_aravis->n_lost += n_lost;
+			}
+		}
+	}
+	gst_aravis->have_frame_id = TRUE;
+	gst_aravis->last_frame_id = frame_id;
+	gst_aravis->n_frames++;
+	n_frames = gst_aravis->n_frames;
+	if (n_lost > 0)
+		n_lost_total = gst_aravis->n_lost;
+	GST_OBJECT_UNLOCK (gst_aravis);
 
 	if (!base_src_does_timestamp) {
 		/* The PTS is the running time when the frame's first packet arrived
@@ -1053,6 +1167,20 @@ gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
 			GST_BUFFER_DURATION (*buffer) = timestamp_ns - gst_aravis->last_timestamp;
 		gst_aravis->last_timestamp = timestamp_ns;
 		GST_OBJECT_UNLOCK (gst_aravis);
+	}
+
+	if (n_lost > 0) {
+		GstMessage *qos;
+
+		/* The running time is the frame after the gap's (the lost
+		 * frames' own is unknown); with do-timestamp the base class
+		 * stamps the buffer later and it is unknown here. */
+		GST_INFO_OBJECT (gst_aravis, "%" G_GUINT64_FORMAT " frame(s) missing before frame %"
+				 G_GUINT64_FORMAT, n_lost, frame_id);
+		qos = gst_message_new_qos (GST_OBJECT_CAST (gst_aravis), TRUE, pts, GST_CLOCK_TIME_NONE,
+					   pts, GST_CLOCK_TIME_NONE);
+		gst_message_set_qos_stats (qos, GST_FORMAT_BUFFERS, n_frames, n_lost_total);
+		gst_element_post_message (GST_ELEMENT_CAST (gst_aravis), qos);
 	}
 
 	/* Optionally expose the device timestamp, which the PTS (host receive
@@ -1509,6 +1637,9 @@ gst_aravis_get_property (GObject * object, guint prop_id, GValue * value,
 			g_value_set_boolean (value, gst_aravis->chunks_configure);
 			GST_OBJECT_UNLOCK (gst_aravis);
 			break;
+		case PROP_STATS:
+			g_value_take_boxed (value, gst_aravis_create_stats (gst_aravis));
+			break;
 		default:
 			G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
 			break;
@@ -1747,6 +1878,16 @@ gst_aravis_class_init (GstAravisClass * klass)
 				      " \"features\" or the camera and only read the listed chunks",
 				      TRUE,
 				      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+	properties[PROP_STATS] =
+		g_param_spec_boxed ("stats",
+				    "Statistics",
+				    "Frame counters: frames (pushed), lost (missing between pushed frames,"
+				    " by frame id), incomplete (received incomplete or in error, dropped),"
+				    " discont (frame id gaps and resets); plus the counters of the"
+				    " current stream (n_completed_buffers, n_failures, n_missing_frames,"
+				    " packet and resend counters ..., they start again with each stream)",
+				    GST_TYPE_STRUCTURE,
+				    G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
 
 	g_object_class_install_properties (gobject_class,
 					   G_N_ELEMENTS (properties),
