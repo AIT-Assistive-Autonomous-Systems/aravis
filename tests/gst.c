@@ -11,6 +11,10 @@
  * overflow the socket buffer on a loaded host (CI) and lose the frame, and
  * filling large frames costs the fake camera time on slow hosts. */
 #define TIMING_CAPS "video/x-raw,format=GRAY8,width=64,height=64"
+/* the fake camera has no PTP: its timestamps are in its own clock */
+#define FAKE_CLOCK_REFERENCE "timestamp/x-aravis-stream"
+/* the GigE Vision simulator, unsynchronized: the GigE Vision device clock */
+#define GV_CLOCK_REFERENCE "timestamp/x-gige-vision-stream"
 
 static void
 drain_bus (GstElement *pipeline)
@@ -396,7 +400,7 @@ late_start_test (void)
         GstElement *pipeline = gst_pipeline_new ("late-start");
         GstElement *source = make_source ("late-start-source");
         GstElement *sink = gst_element_factory_make ("appsink", "sink");
-        GstCaps *reference = gst_caps_new_empty_simple ("timestamp/x-ptp");
+        GstCaps *reference = gst_caps_new_empty_simple (FAKE_CLOCK_REFERENCE);
         GstCaps *caps;
         GstPad *pad;
         GstClockTime last_pts = GST_CLOCK_TIME_NONE;
@@ -579,7 +583,7 @@ sparse_trigger_test (void)
         GstElement *pipeline = gst_pipeline_new ("sparse-trigger");
         GstElement *source = gst_element_factory_make ("aravissrc", "sparse-source");
         GstElement *sink = gst_element_factory_make ("appsink", "sink");
-        GstCaps *reference = gst_caps_from_string ("timestamp/x-ptp");
+        GstCaps *reference = gst_caps_from_string (GV_CLOCK_REFERENCE);
         GstCaps *caps;
         GstClockTime last_pts = GST_CLOCK_TIME_NONE;
         gint64 last_trigger_us = 0;
@@ -693,7 +697,7 @@ fixed_rate_test (void)
         GstElement *source;
         GstElement *sink;
         GstQuery *query;
-        GstCaps *reference = gst_caps_from_string ("timestamp/x-ptp");
+        GstCaps *reference = gst_caps_from_string (FAKE_CLOCK_REFERENCE);
         ArvCamera *camera = NULL;
         GstClockTime period = GST_SECOND / FIXED_RATE_FPS;
         GstClockTime last_pts = GST_CLOCK_TIME_NONE;
@@ -834,7 +838,7 @@ clock_test_teardown (ClockTest *test)
 static void
 clock_test_pull (ClockTest *test, GstClockTime timeout, gint64 *device_ns, gint64 *lateness_ns)
 {
-        GstCaps *reference = gst_caps_new_empty_simple ("timestamp/x-ptp");
+        GstCaps *reference = gst_caps_new_empty_simple (FAKE_CLOCK_REFERENCE);
         GstSample *sample = gst_app_sink_try_pull_sample (GST_APP_SINK (test->sink), timeout);
         GstReferenceTimestampMeta *meta;
         GstBuffer *buffer;
@@ -1132,6 +1136,72 @@ frame_loss_test (void)
         clock_test_teardown (&test);
 }
 
+/* The reference caps name the device timestamp's clock: the fake camera has no
+ * PTP, so its own clock (with its serial number) unless timestamp-clock says
+ * ptp; the receive time is the system monotonic time, the PTS in running time. */
+static void
+timestamp_meta_check (const char *clock, const char *expected)
+{
+        GError *error = NULL;
+        char *launch = g_strdup_printf ("aravissrc name=src camera-name=Fake_1 add-reference-timestamp-meta=true "
+                                        "add-receive-timestamp-meta=true timestamp-clock=%s ! " TIMING_CAPS
+                                        ",framerate=25/1 ! appsink name=sink sync=false", clock);
+        GstElement *pipeline = gst_parse_launch (launch, &error);
+        GstElement *sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+        GstCaps *any_reference = gst_caps_new_empty_simple (expected);
+        GstCaps *monotonic = gst_caps_new_empty_simple ("timestamp/x-system-monotonic");
+        GstReferenceTimestampMeta *device_meta, *receive_meta;
+        const GstStructure *s;
+        GstSample *sample;
+        GstBuffer *buffer;
+        gint64 before, after;
+        guint i;
+
+        g_assert_no_error (error);
+        before = g_get_monotonic_time () * 1000;
+        g_assert_cmpint (gst_element_set_state (pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+        for (i = 0; i < 3; i++) {
+                sample = gst_app_sink_try_pull_sample (GST_APP_SINK (sink), 2 * GST_SECOND);
+                g_assert_nonnull (sample);
+                after = g_get_monotonic_time () * 1000;
+                buffer = gst_sample_get_buffer (sample);
+
+                device_meta = gst_buffer_get_reference_timestamp_meta (buffer, any_reference);
+                g_assert_nonnull (device_meta);
+                g_assert_cmpuint (device_meta->timestamp, >, 0);
+                s = gst_caps_get_structure (device_meta->reference, 0);
+                g_assert_cmpstr (gst_structure_get_name (s), ==, expected);
+                if (g_str_equal (expected, "timestamp/x-ptp"))
+                        g_assert_false (gst_structure_has_field (s, "device"));
+                else
+                        g_assert_nonnull (gst_structure_get_string (s, "device"));
+
+                receive_meta = gst_buffer_get_reference_timestamp_meta (buffer, monotonic);
+                g_assert_nonnull (receive_meta);
+                g_assert_cmpint ((gint64) receive_meta->timestamp, >=, before);
+                g_assert_cmpint ((gint64) receive_meta->timestamp, <=, after);
+                /* the PTS is the same instant in running time (system clock) */
+                g_assert_cmpint (ABS ((gint64) receive_meta->timestamp -
+                                      (gint64) gst_element_get_base_time (pipeline) -
+                                      (gint64) GST_BUFFER_PTS (buffer)), <, GST_MSECOND);
+                gst_sample_unref (sample);
+        }
+        g_assert_cmpint (gst_element_set_state (pipeline, GST_STATE_NULL), ==, GST_STATE_CHANGE_SUCCESS);
+        gst_caps_unref (any_reference);
+        gst_caps_unref (monotonic);
+        gst_object_unref (sink);
+        gst_object_unref (pipeline);
+        g_free (launch);
+}
+
+static void
+timestamp_meta_test (void)
+{
+        timestamp_meta_check ("auto", FAKE_CLOCK_REFERENCE);
+        timestamp_meta_check ("device", FAKE_CLOCK_REFERENCE);
+        timestamp_meta_check ("ptp", "timestamp/x-ptp");
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -1165,6 +1235,7 @@ main (int argc, char *argv[])
 	g_test_add_func ("/gst/ptp-wait", ptp_wait_test);
 	g_test_add_func ("/gst/device-clock-step", device_clock_step_test);
 	g_test_add_func ("/gst/frame-loss", frame_loss_test);
+	g_test_add_func ("/gst/timestamp-meta", timestamp_meta_test);
 
 	result = g_test_run();
 

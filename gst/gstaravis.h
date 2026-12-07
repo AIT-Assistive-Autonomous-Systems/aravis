@@ -42,6 +42,12 @@ typedef enum {
 	GST_ARAVIS_TIMING_MODE_SPARSE
 } GstAravisTimingMode;
 
+typedef enum {
+	GST_ARAVIS_TIMESTAMP_CLOCK_AUTO,
+	GST_ARAVIS_TIMESTAMP_CLOCK_PTP,
+	GST_ARAVIS_TIMESTAMP_CLOCK_DEVICE
+} GstAravisTimestampClock;
+
 #define GST_TYPE_ARAVIS 		(gst_aravis_get_type())
 #define GST_ARAVIS(obj)			(G_TYPE_CHECK_INSTANCE_CAST((obj),GST_TYPE_ARAVIS,GstAravis))
 #define GST_ARAVIS_CLASS(klass) 	(G_TYPE_CHECK_CLASS_CAST((klass),GST_TYPE_ARAVIS,GstAravis))
@@ -117,6 +123,9 @@ struct _GstAravis {
 	GType *chunk_types;
 
 	gboolean add_reference_timestamp_meta;
+	gboolean add_receive_timestamp_meta;
+	GstAravisTimestampClock timestamp_clock;
+	GstCaps *device_reference;	/* the device timestamp's reference caps, decided at start */
 
 	guint ptp_wait_s;
 	guint ptp_max_offset_ms;

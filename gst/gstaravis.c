@@ -36,6 +36,17 @@
  * missing). The "stats" property has the counters, those of the current
  * stream included.
  *
+ * Timestamps: the PTS is the time the host received the frame (its first
+ * packet), in running time. With add-reference-timestamp-meta the camera's
+ * own timestamp (the capture time) is attached as a GstReferenceTimestampMeta
+ * whose reference caps name its clock: timestamp/x-ptp when the camera is
+ * PTP-synchronized (timestamp-clock, read at start), else the camera's own
+ * clock, timestamp/x-gige-vision-stream or timestamp/x-usb3-vision-stream
+ * (timestamp/x-aravis-stream for other devices) with the device's serial
+ * number in a device field. With add-receive-timestamp-meta the receive time
+ * is attached as timestamp/x-system-monotonic too, so it survives elements
+ * that rewrite the PTS and does not depend on the pipeline clock.
+ *
  * <refsect2>
  * <title>Example launch line</title>
  * |[
@@ -113,6 +124,8 @@ enum
   PROP_STREAM,
   PROP_TRIGGER,
   PROP_ADD_REFERENCE_TIMESTAMP_META,
+  PROP_ADD_RECEIVE_TIMESTAMP_META,
+  PROP_TIMESTAMP_CLOCK,
   PROP_TIMEOUT_POLICY,
   PROP_TIMING_MODE,
   PROP_CHUNKS,
@@ -215,6 +228,26 @@ gst_aravis_timing_mode_get_type (void)
 		timing_mode_type = g_enum_register_static ("GstAravisTimingMode", timing_modes);
 
 	return timing_mode_type;
+}
+
+#define GST_TYPE_ARV_TIMESTAMP_CLOCK (gst_aravis_timestamp_clock_get_type())
+static GType
+gst_aravis_timestamp_clock_get_type (void)
+{
+	static GType timestamp_clock_type = 0;
+
+	static const GEnumValue timestamp_clocks[] = {
+		{GST_ARAVIS_TIMESTAMP_CLOCK_AUTO, "PTP if the camera's PTP status is Slave or Master at start,"
+		 " else the device clock", "auto"},
+		{GST_ARAVIS_TIMESTAMP_CLOCK_PTP, "PTP", "ptp"},
+		{GST_ARAVIS_TIMESTAMP_CLOCK_DEVICE, "The device's own clock", "device"},
+		{0, NULL, NULL},
+	};
+
+	if (!timestamp_clock_type)
+		timestamp_clock_type = g_enum_register_static ("GstAravisTimestampClock", timestamp_clocks);
+
+	return timestamp_clock_type;
 }
 
 G_DEFINE_TYPE (GstAravis, gst_aravis, GST_TYPE_PUSH_SRC);
@@ -1066,6 +1099,61 @@ gst_aravis_ptp_set_mode (GstAravis *gst_aravis, ArvCamera *camera, ArvPtpMode mo
 	return TRUE;
 }
 
+/* The reference caps of the device timestamp: the clock it counts in. A PTP-synchronized
+ * camera (GigE Vision 2.0: the timestamp is the PTP time) gets timestamp/x-ptp; otherwise it is
+ * the camera's own clock, named after the protocol that defines it (GStreamer's
+ * timestamp/x-<source>-stream convention), with the device's serial number: two cameras'
+ * own clocks are never comparable. */
+static GstCaps *
+gst_aravis_device_reference (GstAravis *gst_aravis, ArvCamera *camera, GstAravisTimestampClock clock)
+{
+	ArvDevice *device;
+	const char *name, *serial;
+	gboolean ptp = clock == GST_ARAVIS_TIMESTAMP_CLOCK_PTP;
+
+	if (clock == GST_ARAVIS_TIMESTAMP_CLOCK_AUTO && arv_camera_is_ptp_available (camera, NULL)) {
+		GError *error = NULL;
+		const char *status = arv_camera_get_ptp_status (camera, &error);
+
+		ptp = error == NULL && (g_strcmp0 (status, "Slave") == 0 || g_strcmp0 (status, "Master") == 0);
+		GST_INFO_OBJECT (gst_aravis, "PTP status %s: device timestamps %s", status != NULL ? status : "unknown",
+				 ptp ? "in PTP time" : "in the device's own clock");
+		g_clear_error (&error);
+	}
+	if (ptp)
+		return gst_caps_new_empty_simple ("timestamp/x-ptp");
+
+	device = arv_camera_get_device (camera);
+	if (ARV_IS_GV_DEVICE (device))
+		name = "timestamp/x-gige-vision-stream";
+	else if (ARV_IS_UV_DEVICE (device))
+		name = "timestamp/x-usb3-vision-stream";
+	else
+		name = "timestamp/x-aravis-stream";
+	serial = arv_camera_get_device_serial_number (camera, NULL);
+	if (serial != NULL && serial[0] != '\0')
+		return gst_caps_new_simple (name, "device", G_TYPE_STRING, serial, NULL);
+	return gst_caps_new_empty_simple (name);
+}
+
+/* Decides the device timestamp's reference caps (timestamp-clock; auto reads the PTP status, so
+ * after ptp-wait when there is one). */
+static void
+gst_aravis_decide_reference (GstAravis *gst_aravis, ArvCamera *camera)
+{
+	GstAravisTimestampClock clock;
+	GstCaps *reference;
+
+	GST_OBJECT_LOCK (gst_aravis);
+	clock = gst_aravis->timestamp_clock;
+	GST_OBJECT_UNLOCK (gst_aravis);
+	reference = gst_aravis_device_reference (gst_aravis, camera, clock);
+	GST_OBJECT_LOCK (gst_aravis);
+	gst_caps_replace (&gst_aravis->device_reference, reference);
+	GST_OBJECT_UNLOCK (gst_aravis);
+	gst_caps_unref (reference);
+}
+
 /* ptp-enable and ptp-wait, before the acquisition starts (from the first create()). *stopped:
  * the element is being stopped (unlock), the wait ended early; no error then. */
 static gboolean
@@ -1205,7 +1293,9 @@ gst_aravis_start (GstBaseSrc *src)
 	GError *error = NULL;
 	gboolean result = TRUE;
 	gboolean notify = FALSE;
+	gboolean pending;
 	GstAravis* gst_aravis = GST_ARAVIS(src);
+	ArvCamera *camera;
 
         if (gst_aravis->camera_name != NULL)
                 GST_LOG_OBJECT (gst_aravis, "Open camera '%s'", gst_aravis->camera_name);
@@ -1236,7 +1326,14 @@ gst_aravis_start (GstBaseSrc *src)
 	GST_OBJECT_LOCK (gst_aravis);
 	gst_aravis->start_pending = result && gst_aravis->camera != NULL &&
 		(gst_aravis->ptp_wait_s > 0 || !gst_aravis_ptp_enable_is_no (gst_aravis->ptp_enable));
+	pending = gst_aravis->start_pending;
+	camera = gst_aravis->camera != NULL ? g_object_ref (gst_aravis->camera) : NULL;
 	GST_OBJECT_UNLOCK (gst_aravis);
+
+	/* no ptp-wait: the timestamp's clock now (else after the wait, gst_aravis_start_pending) */
+	if (result && camera != NULL && !pending)
+		gst_aravis_decide_reference (gst_aravis, camera);
+	g_clear_object (&camera);
 
 	return result;
 }
@@ -1263,6 +1360,8 @@ gst_aravis_start_pending (GstAravis *gst_aravis)
 	result = camera != NULL &&
 		gst_aravis_ptp_start (gst_aravis, camera, ptp_wait_s, ptp_max_offset_ms,
 				      ptp_enable, ptp_status, ptp_time, &stopped);
+	if (result)
+		gst_aravis_decide_reference (gst_aravis, camera);
 	g_free (ptp_enable);
 	g_free (ptp_status);
 	g_free (ptp_time);
@@ -1327,7 +1426,8 @@ gst_aravis_stop( GstBaseSrc * src )
 /* Reference caps for the optional capture-time meta. The device timestamp is
  * nanoseconds on the PTP timescale when the device is PTP-synchronized (IEEE
  * 1588), matching the timestamp/x-ptp convention of rtpjitterbuffer. */
-static GstStaticCaps ptp_reference_timestamp_caps = GST_STATIC_CAPS ("timestamp/x-ptp");
+/* the receive time: g_get_monotonic_time, as v4l2src's timestamps */
+static GstStaticCaps monotonic_reference_timestamp_caps = GST_STATIC_CAPS ("timestamp/x-system-monotonic");
 
 /* Frame id increment. GigE Vision block ids without extended ids are 16 bit
  * and wrap from 65535 to 1 (0 is invalid); 64 bit ids do not wrap in
@@ -1600,14 +1700,18 @@ gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
 	}
 
 	/* Optionally expose the device timestamp, which the PTS (host receive
-	 * time in running time) does not carry. A zero timestamp means the device
-	 * did not provide one. */
+	 * time in running time) does not carry, in its clock (decided at start),
+	 * and the receive time itself, which survives a rewritten PTS and does not
+	 * depend on the pipeline clock. A zero timestamp means the device did not
+	 * provide one. */
         GST_OBJECT_LOCK (gst_aravis);
-	if (gst_aravis->add_reference_timestamp_meta && timestamp_ns != 0) {
-		GstCaps *reference = gst_static_caps_get (&ptp_reference_timestamp_caps);
-
-		gst_buffer_add_reference_timestamp_meta (*buffer, reference,
+	if (gst_aravis->add_reference_timestamp_meta && timestamp_ns != 0 && gst_aravis->device_reference != NULL)
+		gst_buffer_add_reference_timestamp_meta (*buffer, gst_aravis->device_reference,
 				timestamp_ns, GST_CLOCK_TIME_NONE);
+	if (gst_aravis->add_receive_timestamp_meta && received_ns != 0) {
+		GstCaps *reference = gst_static_caps_get (&monotonic_reference_timestamp_caps);
+
+		gst_buffer_add_reference_timestamp_meta (*buffer, reference, received_ns, GST_CLOCK_TIME_NONE);
 		gst_caps_unref (reference);
 	}
         GST_OBJECT_UNLOCK (gst_aravis);
@@ -1733,6 +1837,9 @@ gst_aravis_init (GstAravis *gst_aravis)
 
 	gst_aravis->trigger_source = NULL;
 	gst_aravis->add_reference_timestamp_meta = FALSE;
+	gst_aravis->add_receive_timestamp_meta = FALSE;
+	gst_aravis->timestamp_clock = GST_ARAVIS_TIMESTAMP_CLOCK_AUTO;
+	gst_aravis->device_reference = NULL;
 	gst_aravis->ptp_wait_s = 0;
 	gst_aravis->ptp_max_offset_ms = GST_ARAVIS_DEFAULT_PTP_MAX_OFFSET_MS;
 	gst_aravis->ptp_enable = g_strdup (GST_ARAVIS_PTP_NO);
@@ -1764,6 +1871,7 @@ gst_aravis_finalize (GObject * object)
 	g_clear_pointer (&gst_aravis->ptp_enable, g_free);
 	g_clear_pointer (&gst_aravis->ptp_status, g_free);
 	g_clear_pointer (&gst_aravis->ptp_time, g_free);
+	gst_clear_caps (&gst_aravis->device_reference);
         g_clear_pointer (&gst_aravis->trigger_source, g_free);
 	GST_OBJECT_UNLOCK (gst_aravis);
 
@@ -1900,6 +2008,16 @@ gst_aravis_set_property (GObject * object, guint prop_id,
                 case PROP_ADD_REFERENCE_TIMESTAMP_META:
                         GST_OBJECT_LOCK (gst_aravis);
                         gst_aravis->add_reference_timestamp_meta = g_value_get_boolean (value);
+                        GST_OBJECT_UNLOCK (gst_aravis);
+                        break;
+                case PROP_ADD_RECEIVE_TIMESTAMP_META:
+                        GST_OBJECT_LOCK (gst_aravis);
+                        gst_aravis->add_receive_timestamp_meta = g_value_get_boolean (value);
+                        GST_OBJECT_UNLOCK (gst_aravis);
+                        break;
+                case PROP_TIMESTAMP_CLOCK:
+                        GST_OBJECT_LOCK (gst_aravis);
+                        gst_aravis->timestamp_clock = g_value_get_enum (value);
                         GST_OBJECT_UNLOCK (gst_aravis);
                         break;
                 case PROP_TIMEOUT_POLICY:
@@ -2067,6 +2185,16 @@ gst_aravis_get_property (GObject * object, guint prop_id, GValue * value,
 		case PROP_ADD_REFERENCE_TIMESTAMP_META:
 			GST_OBJECT_LOCK (gst_aravis);
 			g_value_set_boolean (value, gst_aravis->add_reference_timestamp_meta);
+			GST_OBJECT_UNLOCK (gst_aravis);
+			break;
+		case PROP_ADD_RECEIVE_TIMESTAMP_META:
+			GST_OBJECT_LOCK (gst_aravis);
+			g_value_set_boolean (value, gst_aravis->add_receive_timestamp_meta);
+			GST_OBJECT_UNLOCK (gst_aravis);
+			break;
+		case PROP_TIMESTAMP_CLOCK:
+			GST_OBJECT_LOCK (gst_aravis);
+			g_value_set_enum (value, gst_aravis->timestamp_clock);
 			GST_OBJECT_UNLOCK (gst_aravis);
 			break;
 		case PROP_TIMEOUT_POLICY:
@@ -2315,11 +2443,30 @@ gst_aravis_class_init (GstAravisClass * klass)
 	properties[PROP_ADD_REFERENCE_TIMESTAMP_META] =
                 g_param_spec_boolean("add-reference-timestamp-meta",
                                      "Add reference timestamp meta",
-                                     "Add a GstReferenceTimestampMeta with timestamp/x-ptp reference"
-                                     " caps to buffers, carrying the device timestamp. Only an"
-                                     " absolute time if the device clock is PTP-synchronized",
+                                     "Add a GstReferenceTimestampMeta carrying the device timestamp. Its"
+                                     " reference caps name the clock (timestamp-clock): timestamp/x-ptp for a"
+                                     " PTP-synchronized camera, else the camera's own clock,"
+                                     " timestamp/x-gige-vision-stream, timestamp/x-usb3-vision-stream or"
+                                     " timestamp/x-aravis-stream, with a device field (serial number)",
                                      FALSE,
                                      G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+	properties[PROP_ADD_RECEIVE_TIMESTAMP_META] =
+                g_param_spec_boolean("add-receive-timestamp-meta",
+                                     "Add receive timestamp meta",
+                                     "Add a GstReferenceTimestampMeta with timestamp/x-system-monotonic reference"
+                                     " caps carrying the time the host received the frame (its first packet;"
+                                     " the system monotonic clock), as the PTS does in running time",
+                                     FALSE,
+                                     G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+	properties[PROP_TIMESTAMP_CLOCK] =
+		g_param_spec_enum ("timestamp-clock",
+				   "Timestamp clock",
+				   "The clock the device timestamps count in, for the reference caps of"
+				   " add-reference-timestamp-meta: auto reads the camera's PTP status at start (after"
+				   " ptp-enable and ptp-wait)",
+				   GST_TYPE_ARV_TIMESTAMP_CLOCK,
+				   GST_ARAVIS_TIMESTAMP_CLOCK_AUTO,
+				   G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 	properties[PROP_PTP_WAIT] =
 		g_param_spec_uint ("ptp-wait",
 				   "PTP wait",
