@@ -1596,6 +1596,87 @@ skip_frames_test (void)
 	g_object_unref (fake_camera);
 }
 
+/* Frames held back are delivered in a burst, captured on time; a delivery
+ * slower than the capture fills the camera's queue, then frames are lost. */
+
+static void
+delivery_test (void)
+{
+	ArvCamera *camera;
+	ArvFakeCamera *fake_camera;
+	ArvStream *stream;
+	ArvBuffer *buffers[4];
+	GError *error = NULL;
+	guint64 id;
+	guint64 n_jumps = 0;
+	int i;
+
+	camera = arv_camera_new ("Fake_1", &error);
+	g_assert_no_error (error);
+	fake_camera = arv_fake_device_get_fake_camera (ARV_FAKE_DEVICE (arv_camera_get_device (camera)));
+	stream = arv_camera_create_stream (camera, NULL, NULL, NULL, &error);
+	g_assert_no_error (error);
+
+	arv_camera_set_frame_rate (camera, 50.0, &error);
+	g_assert_no_error (error);
+	for (i = 0; i < 20; i++)
+		arv_stream_push_buffer (stream, arv_buffer_new (arv_camera_get_payload (camera, NULL), NULL));
+	arv_camera_set_acquisition_mode (camera, ARV_ACQUISITION_MODE_CONTINUOUS, NULL);
+	arv_camera_start_acquisition (camera, &error);
+	g_assert_no_error (error);
+
+	buffers[0] = arv_stream_timeout_pop_buffer (stream, 1000000);
+	g_assert_nonnull (buffers[0]);
+	id = arv_buffer_get_frame_id (buffers[0]);
+	arv_stream_push_buffer (stream, buffers[0]);
+
+	/* 3 frames held: 4 consecutive frames, captured 20 ms apart, delivered at once */
+	arv_fake_camera_hold_frames (fake_camera, 3);
+	for (i = 0; i < 4; i++) {
+		buffers[i] = arv_stream_timeout_pop_buffer (stream, 1000000);
+		g_assert_nonnull (buffers[i]);
+		g_assert_cmpuint (arv_buffer_get_frame_id (buffers[i]), ==, id % 65535 + 1);
+		id = arv_buffer_get_frame_id (buffers[i]);
+	}
+	g_assert_cmpint (arv_buffer_get_timestamp (buffers[3]) - arv_buffer_get_timestamp (buffers[0]), >,
+			 50000000);
+	g_assert_cmpint (arv_buffer_get_system_timestamp (buffers[3]) -
+			 arv_buffer_get_system_timestamp (buffers[0]), <, 10000000);
+	for (i = 0; i < 4; i++)
+		arv_stream_push_buffer (stream, buffers[i]);
+
+	/* 2 frames lost: the id jumps by 3, one slot of 3 delivered */
+	buffers[0] = arv_stream_timeout_pop_buffer (stream, 1000000);
+	g_assert_nonnull (buffers[0]);
+	id = arv_buffer_get_frame_id (buffers[0]);
+	arv_fake_camera_drop_frames (fake_camera, 2);
+	buffers[1] = arv_stream_timeout_pop_buffer (stream, 1000000);
+	g_assert_nonnull (buffers[1]);
+	g_assert_cmpuint (arv_buffer_get_frame_id (buffers[1]), ==, (id + 3 - 1) % 65535 + 1);
+	g_assert_cmpint (arv_buffer_get_timestamp (buffers[1]) - arv_buffer_get_timestamp (buffers[0]), >, 50000000);
+	id = arv_buffer_get_frame_id (buffers[1]);
+	arv_stream_push_buffer (stream, buffers[0]);
+	arv_stream_push_buffer (stream, buffers[1]);
+
+	/* delivered every 60 ms with room for 2 frames: frames lost, ids jump */
+	arv_fake_camera_set_delivery (fake_camera, 60000000, 2);
+	for (i = 0; i < 15; i++) {
+		ArvBuffer *buffer = arv_stream_timeout_pop_buffer (stream, 1000000);
+
+		g_assert_nonnull (buffer);
+		if (arv_buffer_get_frame_id (buffer) != id % 65535 + 1)
+			n_jumps++;
+		id = arv_buffer_get_frame_id (buffer);
+		arv_stream_push_buffer (stream, buffer);
+	}
+	g_assert_cmpuint (n_jumps, >, 5);
+	arv_fake_camera_set_delivery (fake_camera, 0, 0);
+
+	arv_camera_stop_acquisition (camera, NULL);
+	g_clear_object (&stream);
+	g_clear_object (&camera);
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -1634,6 +1715,7 @@ main (int argc, char *argv[])
 #endif
 	g_test_add_func ("/fake/timestamp-clock", timestamp_clock_test);
 	g_test_add_func ("/fake/skip-frames", skip_frames_test);
+	g_test_add_func ("/fake/delivery", delivery_test);
 
 	result = g_test_run();
 

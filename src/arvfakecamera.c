@@ -81,6 +81,12 @@ typedef struct {
 	double timestamp_drift_ppm;
 	gint64 timestamp_anchor_ns;	/* host clock at the last (re)synchronization */
 
+	GMutex delivery_mutex;
+	guint hold_frames;		/* frames still to hold back before a burst */
+	guint drop_frames;		/* frames still to lose after their capture */
+	gint64 delivery_interval_ns;	/* minimum time between two deliveries, 0: none */
+	guint delivery_queue_size;	/* frames the camera can keep, 0: no limit */
+
 	GMutex fill_pattern_mutex;
 
 	ArvFakeCameraFillPattern fill_pattern_callback;
@@ -996,6 +1002,117 @@ arv_fake_camera_skip_frames (ArvFakeCamera *camera, guint n_frames)
 }
 
 /**
+ * arv_fake_camera_hold_frames:
+ * @camera: a #ArvFakeCamera
+ * @n_frames: number of frames to hold back
+ *
+ * Simulate a delay between the capture and the delivery of frames (a queue on
+ * the way, a congested link): the next @n_frames frames are captured on time
+ * (frame id, device timestamp) but kept in the camera, then delivered in a
+ * burst together with the frame after them. The system timestamp of a frame
+ * is the time of its delivery. Frames that do not fit in the delivery queue
+ * (arv_fake_camera_set_delivery()) are lost.
+ *
+ * Since: 0.10.0
+ */
+
+void
+arv_fake_camera_hold_frames (ArvFakeCamera *camera, guint n_frames)
+{
+	g_return_if_fail (ARV_IS_FAKE_CAMERA (camera));
+
+	g_mutex_lock (&camera->priv->delivery_mutex);
+	camera->priv->hold_frames += n_frames;
+	g_mutex_unlock (&camera->priv->delivery_mutex);
+}
+
+/**
+ * arv_fake_camera_drop_frames:
+ * @camera: a #ArvFakeCamera
+ * @n_frames: number of frames to lose
+ *
+ * Simulate the loss of the next @n_frames frames on the way: they are
+ * captured (their frame ids are used) but never delivered, so the frame id
+ * jumps and their slots stay empty. Unlike arv_fake_camera_skip_frames(),
+ * which only makes the frame id jump.
+ *
+ * Since: 0.10.0
+ */
+
+void
+arv_fake_camera_drop_frames (ArvFakeCamera *camera, guint n_frames)
+{
+	g_return_if_fail (ARV_IS_FAKE_CAMERA (camera));
+
+	g_mutex_lock (&camera->priv->delivery_mutex);
+	camera->priv->drop_frames += n_frames;
+	g_mutex_unlock (&camera->priv->delivery_mutex);
+}
+
+/**
+ * arv_fake_camera_set_delivery:
+ * @camera: a #ArvFakeCamera
+ * @interval_ns: minimum time between two delivered frames, 0 for none
+ * @queue_size: number of frames the camera can keep, 0 for no limit
+ *
+ * Simulate a link slower than the capture (a throughput limit): captured
+ * frames wait in a queue of @queue_size frames and leave it at most every
+ * @interval_ns, at the frame slots. A frame captured while the queue is full
+ * is lost: the frame id of the next one jumps. The default delivers each
+ * frame when it is captured.
+ *
+ * Since: 0.10.0
+ */
+
+void
+arv_fake_camera_set_delivery (ArvFakeCamera *camera, gint64 interval_ns, guint queue_size)
+{
+	g_return_if_fail (ARV_IS_FAKE_CAMERA (camera));
+	g_return_if_fail (interval_ns >= 0);
+
+	g_mutex_lock (&camera->priv->delivery_mutex);
+	camera->priv->delivery_interval_ns = interval_ns;
+	camera->priv->delivery_queue_size = queue_size;
+	g_mutex_unlock (&camera->priv->delivery_mutex);
+}
+
+/**
+ * arv_fake_camera_get_delivery:
+ * @camera: a #ArvFakeCamera
+ * @interval_ns: (out) (optional): minimum time between two delivered frames
+ * @queue_size: (out) (optional): frames the camera can keep, 0 for no limit
+ * @hold: (out) (optional): %TRUE if the frame captured now is to be held back
+ * @drop: (out) (optional): %TRUE if the frame captured now is lost
+ *
+ * The delivery of the frame captured now, for the stream: one held or
+ * dropped frame is accounted for by each call.
+ *
+ * Since: 0.10.0
+ */
+
+void
+arv_fake_camera_get_delivery (ArvFakeCamera *camera, gint64 *interval_ns, guint *queue_size, gboolean *hold,
+			      gboolean *drop)
+{
+	g_return_if_fail (ARV_IS_FAKE_CAMERA (camera));
+
+	g_mutex_lock (&camera->priv->delivery_mutex);
+	if (interval_ns != NULL)
+		*interval_ns = camera->priv->delivery_interval_ns;
+	if (queue_size != NULL)
+		*queue_size = camera->priv->delivery_queue_size;
+	if (hold != NULL)
+		*hold = camera->priv->drop_frames == 0 && camera->priv->hold_frames > 0;
+	if (drop != NULL)
+		*drop = camera->priv->drop_frames > 0;
+	if (camera->priv->drop_frames > 0)
+		camera->priv->drop_frames--;
+	else if (camera->priv->hold_frames > 0)
+		camera->priv->hold_frames--;
+	g_mutex_unlock (&camera->priv->delivery_mutex);
+}
+
+/**
  * arv_fake_camera_resync_timestamp:
  * @camera: a #ArvFakeCamera
  *
@@ -1250,6 +1367,7 @@ arv_fake_camera_init (ArvFakeCamera *fake_camera)
 
 	fake_camera->priv->trigger_frequency = 25.0;
 	g_mutex_init (&fake_camera->priv->timestamp_mutex);
+	g_mutex_init (&fake_camera->priv->delivery_mutex);
 	fake_camera->priv->timestamp_clock = ARV_FAKE_CAMERA_TIMESTAMP_CLOCK_MONOTONIC;
 	fake_camera->priv->frame_id = 65400; /* Trigger circular counter bugs sooner */
 }
@@ -1269,6 +1387,7 @@ arv_fake_camera_finalize (GObject *object)
 
 	g_mutex_clear (&fake_camera->priv->fill_pattern_mutex);
 	g_mutex_clear (&fake_camera->priv->timestamp_mutex);
+	g_mutex_clear (&fake_camera->priv->delivery_mutex);
 	g_clear_pointer (&fake_camera->priv->memory, g_free);
 	g_clear_pointer (&fake_camera->priv->genicam_xml, g_free);
         g_clear_pointer (&fake_camera->priv->genicam_xml_url, g_free);

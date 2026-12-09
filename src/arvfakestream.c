@@ -80,46 +80,80 @@ arv_fake_stream_thread (void *data)
 {
 	ArvFakeStreamThreadData *thread_data = data;
 	ArvBuffer *buffer;
+	GQueue *held;
+	gint64 last_delivery_ns = 0;
 
 	arv_debug_stream_thread ("[FakeStream::thread] Start");
 
 	if (thread_data->callback != NULL)
 		thread_data->callback (thread_data->callback_data, ARV_STREAM_CALLBACK_TYPE_INIT, NULL);
 
-	while (!g_atomic_int_get (&thread_data->cancel)) {
-		arv_fake_camera_wait_for_next_frame (thread_data->fake_camera);
-		buffer = arv_stream_pop_input_buffer (thread_data->stream);
-		if (buffer != NULL) {
-                        buffer->priv->received_size = 0;
-			if (thread_data->callback != NULL)
-				thread_data->callback (thread_data->callback_data, ARV_STREAM_CALLBACK_TYPE_START_BUFFER,
-						       NULL);
+	/* Frames captured but not delivered yet (arv_fake_camera_hold_frames,
+	 * arv_fake_camera_set_delivery): the camera's queue. */
+	held = g_queue_new ();
 
-			arv_fake_camera_fill_buffer (thread_data->fake_camera, buffer, NULL);
+	while (!g_atomic_int_get (&thread_data->cancel)) {
+		gint64 interval_ns;
+		guint queue_size;
+		gboolean hold;
+		gboolean drop;
+
+		arv_fake_camera_wait_for_next_frame (thread_data->fake_camera);
+		arv_fake_camera_get_delivery (thread_data->fake_camera, &interval_ns, &queue_size, &hold, &drop);
+
+		if (drop || (queue_size > 0 && g_queue_get_length (held) >= queue_size)) {
+			/* captured, but lost on the way or no room left in the camera */
+			arv_fake_camera_skip_frames (thread_data->fake_camera, 1);
+		} else {
+			buffer = arv_stream_pop_input_buffer (thread_data->stream);
+			if (buffer != NULL) {
+				buffer->priv->received_size = 0;
+				if (thread_data->callback != NULL)
+					thread_data->callback (thread_data->callback_data,
+							       ARV_STREAM_CALLBACK_TYPE_START_BUFFER, NULL);
+
+				arv_fake_camera_fill_buffer (thread_data->fake_camera, buffer, NULL);
 
 #if ARAVIS_HAS_EVENT
-			if (arv_fake_camera_get_event_notification (thread_data->fake_camera,
-								    ARV_FAKE_CAMERA_EVENT_EXPOSURE_END)) {
-				ArvGvcpPacket *packet;
-				ArvEvent *event;
-				size_t packet_size;
+				if (arv_fake_camera_get_event_notification (thread_data->fake_camera,
+									    ARV_FAKE_CAMERA_EVENT_EXPOSURE_END)) {
+					ArvGvcpPacket *packet;
+					ArvEvent *event;
+					size_t packet_size;
 
-				/* Use the same event record layout than the GigEVision fake camera, which allows to
-				 * use the same Genicam data */
-				packet = arv_gvcp_packet_new_eventdata_cmd (ARV_FAKE_CAMERA_EVENT_EXPOSURE_END, 0,
-									    buffer->priv->frame_id,
-									    buffer->priv->timestamp_ns,
-									    NULL, 0, FALSE, 0, &packet_size);
-				event = arv_event_new (ARV_FAKE_CAMERA_EVENT_EXPOSURE_END,
-						       buffer->priv->timestamp_ns, buffer->priv->frame_id, 0,
-						       packet->data, packet_size - sizeof (ArvGvcpHeader));
-				arv_device_queue_event (thread_data->device, event);
-				g_object_unref (event);
-				g_free (packet);
-			}
+					/* Use the same event record layout than the GigEVision fake camera, which allows to
+					 * use the same Genicam data */
+					packet = arv_gvcp_packet_new_eventdata_cmd (ARV_FAKE_CAMERA_EVENT_EXPOSURE_END, 0,
+										    buffer->priv->frame_id,
+										    buffer->priv->timestamp_ns,
+										    NULL, 0, FALSE, 0, &packet_size);
+					event = arv_event_new (ARV_FAKE_CAMERA_EVENT_EXPOSURE_END,
+							       buffer->priv->timestamp_ns, buffer->priv->frame_id, 0,
+							       packet->data, packet_size - sizeof (ArvGvcpHeader));
+					arv_device_queue_event (thread_data->device, event);
+					g_object_unref (event);
+					g_free (packet);
+				}
 #endif
 
-                        thread_data->n_transferred_bytes += buffer->priv->allocated_size;
+				g_queue_push_tail (held, buffer);
+			} else
+				thread_data->n_underruns++;
+		}
+
+		/* Delivered: all at once, or one per frame slot at most every
+		 * interval; the system timestamp is the delivery time. */
+		while (!hold && !g_queue_is_empty (held)) {
+			gint64 now_ns = g_get_monotonic_time () * 1000;
+
+			if (interval_ns > 0 && last_delivery_ns > 0 && now_ns - last_delivery_ns < interval_ns)
+				break;
+
+			buffer = g_queue_pop_head (held);
+			buffer->priv->system_timestamp_ns = now_ns;
+			last_delivery_ns = now_ns;
+
+			thread_data->n_transferred_bytes += buffer->priv->allocated_size;
 
 			if (buffer->priv->status == ARV_BUFFER_STATUS_SUCCESS)
 				thread_data->n_completed_buffers++;
@@ -130,9 +164,15 @@ arv_fake_stream_thread (void *data)
 			if (thread_data->callback != NULL)
 				thread_data->callback (thread_data->callback_data, ARV_STREAM_CALLBACK_TYPE_BUFFER_DONE,
 						       buffer);
-		} else
-			thread_data->n_underruns++;
+			if (interval_ns > 0)
+				break;
+		}
 	}
+
+	/* not delivered: back to the input queue */
+	while ((buffer = g_queue_pop_head (held)) != NULL)
+		arv_stream_push_buffer (thread_data->stream, buffer);
+	g_queue_free (held);
 
 	if (thread_data->callback != NULL)
 		thread_data->callback (thread_data->callback_data, ARV_STREAM_CALLBACK_TYPE_EXIT, NULL);
