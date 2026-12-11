@@ -86,6 +86,8 @@ struct _GstAravis {
         GstAravisTimeoutPolicy timeout_policy;
         GstAravisTimingMode timing_mode;
         gint unlock_requested;
+	gboolean start_pending;		/* ptp-enable/ptp-wait still to do: the first create() does it,
+					 * then starts the acquisition (stoppable, nothing queued before) */
 
 	ArvCamera *camera;
 	ArvStream *stream;

@@ -454,6 +454,69 @@ late_start_test (void)
         gst_object_unref (pipeline);
 }
 
+/* ptp-wait runs in the streaming thread before the acquisition starts: no frame before the
+ * camera is synchronized, and a stop ends the wait at once instead of after ptp-wait seconds.
+ * The fake camera has no PTP, so a custom ptp-status condition stands in (never met, then met). */
+
+static GstElement *
+ptp_wait_pipeline (const char *condition)
+{
+        GError *error = NULL;
+        char *launch = g_strdup_printf ("aravissrc name=src camera-name=Fake_1 ptp-wait=30 "
+                                        "ptp-status=\"%s\" ptp-time=\"\" ! " TIMING_CAPS
+                                        " ! appsink name=sink sync=false", condition);
+        GstElement *pipeline = gst_parse_launch (launch, &error);
+
+        g_assert_no_error (error);
+        g_free (launch);
+        return pipeline;
+}
+
+static void
+ptp_wait_test (void)
+{
+        GstElement *pipeline = ptp_wait_pipeline ("DeviceVendorName=nobody");
+        GstElement *source = gst_bin_get_by_name (GST_BIN (pipeline), "src");
+        GstElement *sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+        ArvCamera *camera = NULL;
+        char *vendor, *condition;
+        gint64 start_us;
+
+        g_object_get (source, "camera", &camera, NULL);
+        g_assert_true (ARV_IS_CAMERA (camera));
+        vendor = g_strdup (arv_device_get_string_feature_value (arv_camera_get_device (camera),
+                                                                "DeviceVendorName", NULL));
+        g_assert_nonnull (vendor);
+        g_object_unref (camera);
+
+        /* never synchronized: PLAYING, but no frame; the stop returns at once */
+        g_assert_cmpint (gst_element_set_state (pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+        g_assert_null (gst_app_sink_try_pull_sample (GST_APP_SINK (sink), GST_SECOND));
+        start_us = g_get_monotonic_time ();
+        g_assert_cmpint (gst_element_set_state (pipeline, GST_STATE_NULL), ==, GST_STATE_CHANGE_SUCCESS);
+        g_assert_cmpint (g_get_monotonic_time () - start_us, <, G_USEC_PER_SEC);
+        gst_object_unref (source);
+        gst_object_unref (sink);
+        gst_object_unref (pipeline);
+
+        /* synchronized: frames flow */
+        condition = g_strdup_printf ("DeviceVendorName=%s", vendor);
+        pipeline = ptp_wait_pipeline (condition);
+        sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+        g_assert_cmpint (gst_element_set_state (pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+        {
+                GstSample *sample = gst_app_sink_try_pull_sample (GST_APP_SINK (sink), 3 * GST_SECOND);
+
+                g_assert_nonnull (sample);
+                gst_sample_unref (sample);
+        }
+        g_assert_cmpint (gst_element_set_state (pipeline, GST_STATE_NULL), ==, GST_STATE_CHANGE_SUCCESS);
+        gst_object_unref (sink);
+        gst_object_unref (pipeline);
+        g_free (condition);
+        g_free (vendor);
+}
+
 /* Sparse (triggered) stream: each software trigger gives exactly one frame, a
  * pause longer than the buffer timeout is not an error with
  * timeout-policy=wait, and the PTS spacing follows the spacing of the
@@ -1099,6 +1162,7 @@ main (int argc, char *argv[])
 	g_test_add_func ("/gst/sparse-trigger", sparse_trigger_test);
 	g_test_add_func ("/gst/fixed-rate", fixed_rate_test);
 	g_test_add_func ("/gst/device-clock-drift", device_clock_drift_test);
+	g_test_add_func ("/gst/ptp-wait", ptp_wait_test);
 	g_test_add_func ("/gst/device-clock-step", device_clock_step_test);
 	g_test_add_func ("/gst/frame-loss", frame_loss_test);
 

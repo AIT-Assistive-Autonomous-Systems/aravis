@@ -562,7 +562,8 @@ gst_aravis_set_caps (GstBaseSrc *src, GstCaps *caps)
 		goto failed;
 	}
 
-	arv_camera_stop_acquisition (gst_aravis->camera, &error);
+	if (!gst_aravis->start_pending)	/* not started yet while ptp-wait is pending */
+		arv_camera_stop_acquisition (gst_aravis->camera, &error);
 
 	orig_stream = g_steal_pointer (&gst_aravis->stream);
 
@@ -664,8 +665,11 @@ gst_aravis_set_caps (GstBaseSrc *src, GstCaps *caps)
 		arv_stream_push_buffer (gst_aravis->stream,
 					arv_buffer_new (gst_aravis->payload, NULL));
 
-	GST_LOG_OBJECT (gst_aravis, "Start acquisition");
-	arv_camera_start_acquisition (gst_aravis->camera, &error);
+	if (!gst_aravis->start_pending) {
+		GST_LOG_OBJECT (gst_aravis, "Start acquisition");
+		arv_camera_start_acquisition (gst_aravis->camera, &error);
+	} else
+		GST_LOG_OBJECT (gst_aravis, "Acquisition starts once ptp-enable/ptp-wait are done");
 
 	gst_aravis->last_pts = GST_CLOCK_TIME_NONE;
 	gst_aravis->last_timestamp = 0;
@@ -855,7 +859,9 @@ gst_aravis_init_error (GstAravis *gst_aravis, GError *error)
 	g_error_free (error);
 }
 
-/* PTP (ptp-enable, ptp-wait): set the camera's PTP mode, then wait until its status says
+/* PTP (ptp-enable, ptp-wait), before the acquisition starts (the first create(), streaming
+ * thread: a stop ends the wait, nothing is captured before): set the camera's PTP mode, then wait
+ * until its status says
  * synchronized (ptp-status) and its clock agrees with the host's (ptp-time). Status alone is not
  * enough: right after PTP is enabled (power-up, reset), a camera can report Slave before its clock
  * is stepped. The modes and "auto" use the ArvCamera PTP functions, which know the usual feature
@@ -1060,10 +1066,12 @@ gst_aravis_ptp_set_mode (GstAravis *gst_aravis, ArvCamera *camera, ArvPtpMode mo
 	return TRUE;
 }
 
-/* ptp-enable and ptp-wait at start */
+/* ptp-enable and ptp-wait, before the acquisition starts (from the first create()). *stopped:
+ * the element is being stopped (unlock), the wait ended early; no error then. */
 static gboolean
 gst_aravis_ptp_start (GstAravis *gst_aravis, ArvCamera *camera, guint timeout_s, guint max_offset_ms,
-		      const char *enable, const char *status_setting, const char *time_setting)
+		      const char *enable, const char *status_setting, const char *time_setting,
+		      gboolean *stopped)
 {
 	GError *error = NULL;
 	char *status = NULL;
@@ -1170,7 +1178,16 @@ gst_aravis_ptp_start (GstAravis *gst_aravis, ArvCamera *camera, guint timeout_s,
 		}
 		GST_DEBUG_OBJECT (gst_aravis, "ptp-wait: %s%s", status != NULL ? status : "",
 				  clock_read ? ", clock not yet synchronized" : "");
-		g_usleep (G_USEC_PER_SEC / 4);
+		/* 250 ms between checks, in slices: a stop (unlock) ends the wait at once */
+		for (int slice = 0; slice < 5; slice++) {
+			if (g_atomic_int_get (&gst_aravis->unlock_requested)) {
+				GST_INFO_OBJECT (gst_aravis, "ptp-wait: stopped while waiting");
+				*stopped = TRUE;
+				g_free (status);
+				return FALSE;
+			}
+			g_usleep (G_USEC_PER_SEC / 20);
+		}
 	}
 
 	if (clock_read)
@@ -1189,9 +1206,6 @@ gst_aravis_start (GstBaseSrc *src)
 	gboolean result = TRUE;
 	gboolean notify = FALSE;
 	GstAravis* gst_aravis = GST_ARAVIS(src);
-	ArvCamera *camera;
-	guint ptp_wait_s, ptp_max_offset_ms;
-	char *ptp_enable, *ptp_status, *ptp_time;
 
         if (gst_aravis->camera_name != NULL)
                 GST_LOG_OBJECT (gst_aravis, "Open camera '%s'", gst_aravis->camera_name);
@@ -1216,6 +1230,27 @@ gst_aravis_start (GstBaseSrc *src)
 	if (error)
                 gst_aravis_init_error (gst_aravis, error);
 
+	/* ptp-enable and ptp-wait run in the streaming thread before the acquisition starts (the
+	 * first create()): a stop can end the wait, and no frame is captured before the camera is
+	 * synchronized */
+	GST_OBJECT_LOCK (gst_aravis);
+	gst_aravis->start_pending = result && gst_aravis->camera != NULL &&
+		(gst_aravis->ptp_wait_s > 0 || !gst_aravis_ptp_enable_is_no (gst_aravis->ptp_enable));
+	GST_OBJECT_UNLOCK (gst_aravis);
+
+	return result;
+}
+
+/* The first create() after a start with ptp-enable/ptp-wait: PTP, then the acquisition. */
+static GstFlowReturn
+gst_aravis_start_pending (GstAravis *gst_aravis)
+{
+	GError *error = NULL;
+	ArvCamera *camera;
+	guint ptp_wait_s, ptp_max_offset_ms;
+	char *ptp_enable, *ptp_status, *ptp_time;
+	gboolean stopped = FALSE, result;
+
 	GST_OBJECT_LOCK (gst_aravis);
 	ptp_wait_s = gst_aravis->ptp_wait_s;
 	ptp_max_offset_ms = gst_aravis->ptp_max_offset_ms;
@@ -1225,15 +1260,30 @@ gst_aravis_start (GstBaseSrc *src)
 	camera = gst_aravis->camera != NULL ? g_object_ref (gst_aravis->camera) : NULL;
 	GST_OBJECT_UNLOCK (gst_aravis);
 
-	if (result && camera != NULL && (ptp_wait_s > 0 || !gst_aravis_ptp_enable_is_no (ptp_enable)))
-		result = gst_aravis_ptp_start (gst_aravis, camera, ptp_wait_s, ptp_max_offset_ms,
-					       ptp_enable, ptp_status, ptp_time);
-	g_clear_object (&camera);
+	result = camera != NULL &&
+		gst_aravis_ptp_start (gst_aravis, camera, ptp_wait_s, ptp_max_offset_ms,
+				      ptp_enable, ptp_status, ptp_time, &stopped);
 	g_free (ptp_enable);
 	g_free (ptp_status);
 	g_free (ptp_time);
+	if (!result) {
+		g_clear_object (&camera);
+		return stopped ? GST_FLOW_FLUSHING : GST_FLOW_ERROR;
+	}
 
-	return result;
+	GST_OBJECT_LOCK (gst_aravis);
+	gst_aravis->start_pending = FALSE;
+	GST_LOG_OBJECT (gst_aravis, "Start acquisition (after ptp-wait)");
+	arv_camera_start_acquisition (camera, &error);
+	GST_OBJECT_UNLOCK (gst_aravis);
+	g_object_unref (camera);
+	if (error != NULL) {
+		GST_ELEMENT_ERROR (gst_aravis, RESOURCE, READ,
+				   (_("Could not start the acquisition: %s"), error->message), (NULL));
+		g_error_free (error);
+		return GST_FLOW_ERROR;
+	}
+	return GST_FLOW_OK;
 }
 
 
@@ -1247,7 +1297,9 @@ gst_aravis_stop( GstBaseSrc * src )
 	GstCaps *all_caps;
 
 	GST_OBJECT_LOCK (gst_aravis);
-	arv_camera_stop_acquisition (gst_aravis->camera, &error);
+	if (!gst_aravis->start_pending)	/* never started: stopped while ptp-wait was pending */
+		arv_camera_stop_acquisition (gst_aravis->camera, &error);
+	gst_aravis->start_pending = FALSE;
 	camera = g_steal_pointer (&gst_aravis->camera);
 	stream = g_steal_pointer (&gst_aravis->stream);
 	all_caps = g_steal_pointer (&gst_aravis->all_caps);
@@ -1370,6 +1422,15 @@ gst_aravis_create (GstPushSrc * push_src, GstBuffer ** buffer)
 	base_src_does_timestamp = gst_base_src_get_do_timestamp(GST_BASE_SRC(push_src));
 
 	GST_OBJECT_LOCK (gst_aravis);
+	if (gst_aravis->start_pending) {
+		GstFlowReturn ret;
+
+		GST_OBJECT_UNLOCK (gst_aravis);
+		ret = gst_aravis_start_pending (gst_aravis);
+		if (ret != GST_FLOW_OK)
+			return ret;
+		GST_OBJECT_LOCK (gst_aravis);
+	}
         stream = gst_aravis->stream != NULL ? g_object_ref (gst_aravis->stream) : NULL;
         timeout_policy = gst_aravis->timeout_policy;
         timing_mode = gst_aravis->timing_mode;
@@ -2262,9 +2323,11 @@ gst_aravis_class_init (GstAravisClass * klass)
 	properties[PROP_PTP_WAIT] =
 		g_param_spec_uint ("ptp-wait",
 				   "PTP wait",
-				   "Seconds to wait at start until the camera's PTP is synchronized: its status"
+				   "Seconds to wait, before the acquisition starts (in the streaming thread, so no"
+				   " frame is captured before), until the camera's PTP is synchronized: its status"
 				   " (ptp-status) and its clock within ptp-max-offset of the host's, UTC or TAI"
-				   " (ptp-time); the start fails otherwise. 0: no wait",
+				   " (ptp-time); a stream error otherwise. Stopping the element ends the wait."
+				   " 0: no wait",
 				   0, G_MAXUINT, 0,
 				   G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 	properties[PROP_PTP_MAX_OFFSET] =
@@ -2277,7 +2340,7 @@ gst_aravis_class_init (GstAravisClass * klass)
 	properties[PROP_PTP_ENABLE] =
 		g_param_spec_string ("ptp-enable",
 				     "PTP mode",
-				     "The camera's PTP mode, set at start: \"no\" (leave it as it is; if it is"
+				     "The camera's PTP mode, set before the acquisition starts: \"no\" (leave it as it is; if it is"
 				     " off, ptp-wait does not wait), \"off\","
 				     " \"auto\" (master or slave by the best master clock algorithm), \"slave\""
 				     " (slave only), \"master\" (master only); the start fails if the camera can't."
