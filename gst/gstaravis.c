@@ -1882,7 +1882,8 @@ gst_aravis_class_init (GstAravisClass * klass)
 		g_param_spec_boxed ("stats",
 				    "Statistics",
 				    "Frame counters: frames (pushed), lost (missing between pushed frames,"
-				    " by frame id), incomplete (received incomplete or in error, dropped),"
+				    " by frame id; includes the incomplete ones, which leave such a gap),"
+				    " incomplete (received incomplete or in error, dropped),"
 				    " discont (frame id gaps and resets); plus the counters of the"
 				    " current stream (n_completed_buffers, n_failures, n_missing_frames,"
 				    " packet and resend counters ..., they start again with each stream)",
